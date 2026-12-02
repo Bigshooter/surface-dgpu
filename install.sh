@@ -34,12 +34,23 @@ done
 command -v pacman >/dev/null || { echo "This installer targets Arch/Omarchy." >&2; exit 1; }
 command -v omarchy >/dev/null || { echo "omarchy CLI not found." >&2; exit 1; }
 
+echo "==> Loading kernel modules"
+sudo modprobe acpi_call 2>/dev/null || true
+sudo modprobe i2c-dev 2>/dev/null || true
+
 echo "==> Installing $BIN"
 sudo install -Dm755 "$REPO_DIR/bin/surface-dgpu" "$BIN"
 
+echo "==> Building the raw-I2C helper"
+command -v cc >/dev/null || { echo "cc not found (install base-devel)" >&2; exit 1; }
+i2craw_tmp=$(mktemp)
+cc -O2 -Wall -o "$i2craw_tmp" "$REPO_DIR/tools/i2craw.c"
+sudo install -Dm755 "$i2craw_tmp" /usr/local/lib/surface-dgpu/i2craw
+rm -f "$i2craw_tmp"
+
 echo "==> Adding passwordless sudo rule for the helper"
 tmp=$(mktemp)
-trap 'rm -f "$tmp"' EXIT
+trap 'rm -f "$tmp" "${i2craw_tmp:-}"' EXIT
 sed -e "s|@USER@|$USER|g" -e "s|@BIN@|$BIN|g" \
   "$REPO_DIR/system/sudoers-surface-dgpu" > "$tmp"
 sudo install -Dm0440 "$tmp" "$SUDOERS"

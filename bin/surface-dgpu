@@ -1,22 +1,50 @@
 #!/usr/bin/env bash
 # Power the discrete GPU in a Surface Book 1 (GM108M / GeForce 940M) on and off.
 #
-# The firmware keeps the dGPU powered down until the ACPI method on
-# \_SB.PCI0.RP05 is called, so the device is absent from the PCI bus at boot.
-# This flips that switch through acpi_call and rescans the bus.
+# How the firmware switch works
+# ----------------------------
+# The dGPU lives in the keyboard base and the firmware keeps it powered down
+# until the ACPI power resource for root port \_SB.PCI0.RP05 is turned on.
+# That resource calls HGON/HGOF, which:
 #
-# Requires: acpi_call-dkms
-#   sudo pacman -S acpi_call-dkms
+#   HGON: pulse SAM command 0x05 -> release GPU reset (PCRA) -> enable the
+#         power GPIO (SGOV) -> leave L2/L3 (L23R handshake) -> retrain link.
+#   HGOF: enter L2/L3 (L23E) -> assert GPU reset (PCRO) -> SAM command 0x04
+#         -> disable/retrain the link.
+#
+# The SAM command is an I2C write to MSHW0030 (bus I2C0, address 0x28). The
+# firmware does that write through a GenericSerialBus OpRegion using
+# AttribRawBytes(0x1A). Mainline i2c-core-acpi does not implement raw-bytes
+# writes, so the in-kernel SCMD fails with AE_BAD_PARAMETER.
+#
+# Workaround used here (stock kernel, no patches): send the same 27-byte SAM
+# payload over raw I2C from userspace, then run HGON/HGOF with SSBR=0 so their
+# internal SCMD becomes a no-op instead of failing.
+#
+# IMPORTANT re-on caveat
+# ----------------------
+# HGOF ends with LDIS/RLNK (link disable + retrain). If that runs while the
+# GPU is already unpowered, the root port's LTSSM latches a link-training
+# error (Link Status 0x0800) and no later HGON can recover it until reboot.
+# So OFF sends SAM 0x04 first and then calls HGOF with SSBR=1: its SCMD write
+# fails, which aborts the method *before* the bad final retrain. The power
+# down and reset-assert steps have already run at that point, and GLNK has
+# been cleared so a later HGON will actually execute.
+#
+# Requires: acpi_call-dkms, the i2craw helper (installed by install.sh)
 #
 # Usage: surface-dgpu {status|on|off|toggle|probe}
 #   status  - prints "on", "off", or "detached"; no root needed
 #   on/off  - change power state; needs root
 #   toggle  - switch, based on current state; needs root
-#   probe   - try several ACPI call forms and print each reply; needs root
-#             (diagnostic for "AE_BAD_PARAMETER" on HGON)
+#   probe   - print diagnostics; needs root
 set -euo pipefail
 
 RP='\_SB.PCI0.RP05'
+I2C0='\_SB.PCI0.I2C0'
+SAM_ADDR=0x28
+GGIV_GPIO='0x02010015'
+I2CRAW=/usr/local/lib/surface-dgpu/i2craw
 PCI_VENDOR=0x10de
 BASE_BATTERY="${SURFACE_DGPU_BASE_BATTERY:-/sys/class/power_supply/BAT2}"
 
@@ -43,62 +71,70 @@ dgpu_present() { dgpu_path >/dev/null 2>&1; }
 
 # Send one call to /proc/acpi/call and print the reply, NUL bytes stripped
 # (the module returns a NUL-padded buffer, which bash would warn about).
-acpi_call() {
+acpi_raw() {
   [ -e /proc/acpi/call ] || modprobe acpi_call
   printf '%s' "$1" > /proc/acpi/call
   tr -d '\000' < /proc/acpi/call
 }
 
-# Call an ACPI method, reporting any non-0x0 reply (an ACPI error string).
+# Call an ACPI method, reporting any reply other than 0x0. Never fails: callers
+# that need a specific result use acpi_raw directly.
 acpi() {
   local reply
-  reply=$(acpi_call "$1")
-  # 0x0 means the method ran without an error; anything else is worth showing.
+  reply=$(acpi_raw "$1")
   if [ -n "$reply" ] && [ "$reply" != "0x0" ]; then
     printf 'acpi_call %s -> %s\n' "$1" "$reply" >&2
   fi
+  return 0
 }
 
-# Diagnostic: find out whether HGON takes arguments and, if it runs, whether the
-# dGPU then shows up. "AE_AML_METHOD_ARG_COUNT" for an N-argument form means the
-# method takes fewer arguments; "AE_BAD_PARAMETER" on the zero-argument form
-# means the method runs but fails internally (usually the embedded controller /
-# SAM handshake is not set up).
-probe() {
-  need_root
-  if base_attached; then echo "base: attached"; else echo "base: detached"; fi
-  if dgpu_present; then
-    echo "dgpu: already present at $(dgpu_path)"
-    return 0
-  fi
-  echo "dgpu: absent"
+# SSBR is the switch behind SCMD. 0 makes SCMD a no-op; 1 restores the normal
+# (broken on mainline) firmware write path.
+set_ssbr() { acpi_raw "$I2C0._REG 0x9 $1" >/dev/null || true; }
 
-  local call reply
-  for call in \
-    "${RP}.HGON" \
-    "${RP}.HGON 0x1" \
-    "${RP}.HGON 0x0 0x0" \
-    "${RP}.HGOF"
-  do
-    reply=$(acpi_call "$call")
-    printf '%-32s -> %s\n' "$call" "${reply:-<empty>}"
-    if dgpu_present; then
-      echo "dgpu appeared at $(dgpu_path)"
-      return 0
-    fi
-    echo 1 > /sys/bus/pci/rescan
-    sleep 1
-    if dgpu_present; then
-      echo "dgpu appeared at $(dgpu_path) after PCI rescan"
-      return 0
-    fi
+ggiv() { acpi_raw "\\_SB.GGIV $GGIV_GPIO"; }
+
+# Wait until the GPU power GPIO reads $1 (0 or 1).
+wait_ggiv() {
+  local want=$1 i g
+  for i in $(seq 1 40); do
+    g=$(ggiv)
+    [ "$g" = "0x$want" ] && return 0
+    sleep 0.1
   done
-
-  echo "dgpu still absent"
-  echo "A zero-argument HGON returning a non-AML error string means the ACPI"
-  echo "method cannot reach the embedded controller (SAM not set up). That needs"
-  echo "the linux-surface surface_dgpu driver/SAM support, not a different call."
   return 1
+}
+
+# Find the i2c bus number hosting the MSHW0030 SAM device. Falls back to the
+# DesignWare controller at PCI 00:15.0 (I2C0 on this machine).
+sam_i2c_bus() {
+  local c parent
+  for c in /sys/bus/i2c/devices/i2c-MSHW0030:*; do
+    [ -e "$c" ] || continue
+    parent=$(basename "$(dirname "$(readlink -f "$c")")")
+    case "$parent" in
+      i2c-*) printf '%s\n' "${parent#i2c-}"; return 0 ;;
+    esac
+  done
+  for c in /sys/bus/i2c/devices/i2c-*; do
+    case "$(readlink -f "$c/device" 2>/dev/null)" in
+      */0000:00:15.0/*) printf '%s\n' "${c##*i2c-}"; return 0 ;;
+    esac
+  done
+  return 1
+}
+
+# The kernel strips the 2-byte GenericSerialBus header (BE EF) and sends
+# access_length+1 = 27 bytes starting at SBUF[2]. CMD lives at payload
+# offset 10. $1 is the SAM command: 4 = power off, 5 = power on.
+sam_send() {
+  local cmd=$1 bus payload i
+  bus=$(sam_i2c_bus) || die "could not find the I2C bus for MSHW0030"
+  [ -x "$I2CRAW" ] || die "missing $I2CRAW (re-run install.sh)"
+  payload=(0x05 0x00 0x3f 0x03 0x24 0x06 0x00 0x13 0x00 0x24
+           "$(printf '0x%02x' "$cmd")")
+  for i in $(seq 1 15); do payload+=(0x00); done
+  "$I2CRAW" "$bus" "$SAM_ADDR" "${payload[@]}" >/dev/null
 }
 
 power_on() {
@@ -106,32 +142,81 @@ power_on() {
   base_attached || die "keyboard base is detached; the dGPU is unavailable"
   if dgpu_present; then echo "on"; return 0; fi
 
-  acpi "${RP}.HGON"
-  sleep 1
-  echo 1 > /sys/bus/pci/rescan
-  sleep 1
+  # Keep SCMD out of the way: we send the SAM payload ourselves.
+  set_ssbr 0
+  acpi "$I2C0.SAM._PS0"                 # wake interrupt to the SAM, harmless if unsupported
+  sam_send 5 || { set_ssbr 1; die "failed to send SAM power-on command"; }
+  if ! wait_ggiv 1; then
+    set_ssbr 1
+    die "GPU power rail did not come up (GGIV != 1)"
+  fi
 
-  dgpu_present || die "dGPU did not appear after HGON (run 'sudo surface-dgpu probe' to see the ACPI reply)"
-  echo "on"
+  local t0 t1 reply i
+  t0=$(date +%s%N)
+  reply=$(acpi_raw "$RP.HGON")
+  t1=$(date +%s%N)
+  set_ssbr 1
+  printf 'HGON -> %s (%d ms)\n' "$reply" $(( (t1 - t0) / 1000000 )) >&2
+
+  for i in $(seq 1 24); do
+    echo 1 > /sys/bus/pci/rescan
+    if dgpu_present; then echo "on"; return 0; fi
+    sleep 0.25
+  done
+  die "dGPU did not appear after HGON (see: journalctl -k | tail)"
 }
 
 power_off() {
   need_root
-  if ! dgpu_present; then echo "off"; return 0; fi
 
-  acpi "${RP}.HGOF"
-  sleep 1
-  # Cut the link so the device stops reporting as present if the EC leaves it.
+  # Detach the driver/endpoint first so a link drop is a clean removal.
   local d
   if d=$(dgpu_path); then
     echo 1 > "$d/remove" 2>/dev/null || true
+    sleep 0.3
   fi
+
+  if ! base_attached; then echo "detached"; return 0; fi
+
+  # Ask the embedded controller to cut GPU power before touching the link.
+  sam_send 4 || die "failed to send SAM power-off command"
+  if ! wait_ggiv 0; then
+    die "GPU power rail did not go down (GGIV != 0); refusing to retrain the link"
+  fi
+
+  # Run the firmware power-down/reset steps, but let SCMD fail (SSBR=1) so
+  # HGOF aborts before its final LDIS/RLNK retrain. That retrain wedges the
+  # root port when the endpoint is already unpowered.
+  set_ssbr 1
+  local reply
+  reply=$(acpi_raw "$RP.HGOF")
+  set_ssbr 1
+  printf 'HGOF -> %s (aborts at SCMD, before link retrain)\n' "$reply" >&2
   echo "off"
 }
 
 status() {
-  base_attached || { echo detached; return 0; }
-  if dgpu_present; then echo on; else echo off; fi
+  base_attached || { echo "detached"; return 0; }
+  if dgpu_present; then echo "on"; else echo "off"; fi
+}
+
+probe() {
+  need_root
+  local d
+  if base_attached; then echo "base: attached"; else echo "base: detached"; fi
+  if d=$(dgpu_path); then echo "dgpu: present at $d"; else echo "dgpu: absent"; fi
+  echo "GGIV: $(ggiv)"
+  echo "SAM i2c bus: $(sam_i2c_bus 2>/dev/null || echo '?')"
+  if [ -e /sys/bus/pci/devices/0000:00:1c.0 ]; then
+    local ls
+    ls=$(setpci -s 00:1c.0 52.w 2>/dev/null || echo '')
+    if [ -n "$ls" ]; then
+      echo "RP05 link status: 0x$ls"
+      if [ $(( 0x$ls & 0x800 )) -ne 0 ]; then
+        echo "  !! link training error latched (reboot required)"
+      fi
+    fi
+  fi
 }
 
 case "${1:-status}" in
