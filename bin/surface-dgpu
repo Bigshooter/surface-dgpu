@@ -8,10 +8,12 @@
 # Requires: acpi_call-dkms
 #   sudo pacman -S acpi_call-dkms
 #
-# Usage: surface-dgpu {status|on|off|toggle}
+# Usage: surface-dgpu {status|on|off|toggle|probe}
 #   status  - prints "on", "off", or "detached"; no root needed
 #   on/off  - change power state; needs root
 #   toggle  - switch, based on current state; needs root
+#   probe   - try several ACPI call forms and print each reply; needs root
+#             (diagnostic for "AE_BAD_PARAMETER" on HGON)
 set -euo pipefail
 
 RP='\_SB.PCI0.RP05'
@@ -39,16 +41,64 @@ dgpu_path() {
 
 dgpu_present() { dgpu_path >/dev/null 2>&1; }
 
-# Call an ACPI method through /proc/acpi/call.
-acpi() {
+# Send one call to /proc/acpi/call and print the reply, NUL bytes stripped
+# (the module returns a NUL-padded buffer, which bash would warn about).
+acpi_call() {
   [ -e /proc/acpi/call ] || modprobe acpi_call
-  printf '%s\n' "$1" > /proc/acpi/call
+  printf '%s' "$1" > /proc/acpi/call
+  tr -d '\000' < /proc/acpi/call
+}
+
+# Call an ACPI method, reporting any non-0x0 reply (an ACPI error string).
+acpi() {
   local reply
-  reply=$(cat /proc/acpi/call)
+  reply=$(acpi_call "$1")
   # 0x0 means the method ran without an error; anything else is worth showing.
   if [ -n "$reply" ] && [ "$reply" != "0x0" ]; then
     printf 'acpi_call %s -> %s\n' "$1" "$reply" >&2
   fi
+}
+
+# Diagnostic: find out whether HGON takes arguments and, if it runs, whether the
+# dGPU then shows up. "AE_AML_METHOD_ARG_COUNT" for an N-argument form means the
+# method takes fewer arguments; "AE_BAD_PARAMETER" on the zero-argument form
+# means the method runs but fails internally (usually the embedded controller /
+# SAM handshake is not set up).
+probe() {
+  need_root
+  if base_attached; then echo "base: attached"; else echo "base: detached"; fi
+  if dgpu_present; then
+    echo "dgpu: already present at $(dgpu_path)"
+    return 0
+  fi
+  echo "dgpu: absent"
+
+  local call reply
+  for call in \
+    "${RP}.HGON" \
+    "${RP}.HGON 0x1" \
+    "${RP}.HGON 0x0 0x0" \
+    "${RP}.HGOF"
+  do
+    reply=$(acpi_call "$call")
+    printf '%-32s -> %s\n' "$call" "${reply:-<empty>}"
+    if dgpu_present; then
+      echo "dgpu appeared at $(dgpu_path)"
+      return 0
+    fi
+    echo 1 > /sys/bus/pci/rescan
+    sleep 1
+    if dgpu_present; then
+      echo "dgpu appeared at $(dgpu_path) after PCI rescan"
+      return 0
+    fi
+  done
+
+  echo "dgpu still absent"
+  echo "A zero-argument HGON returning a non-AML error string means the ACPI"
+  echo "method cannot reach the embedded controller (SAM not set up). That needs"
+  echo "the linux-surface surface_dgpu driver/SAM support, not a different call."
+  return 1
 }
 
 power_on() {
@@ -61,7 +111,7 @@ power_on() {
   echo 1 > /sys/bus/pci/rescan
   sleep 1
 
-  dgpu_present || die "dGPU did not appear after HGON (firmware may be latched; reboot and retry)"
+  dgpu_present || die "dGPU did not appear after HGON (run 'sudo surface-dgpu probe' to see the ACPI reply)"
   echo "on"
 }
 
@@ -88,13 +138,14 @@ case "${1:-status}" in
   status) status ;;
   on) power_on ;;
   off) power_off ;;
+  probe) probe ;;
   toggle)
     need_root
     base_attached || die "keyboard base is detached; the dGPU is unavailable"
     if dgpu_present; then power_off; else power_on; fi
     ;;
   *)
-    echo "usage: surface-dgpu {status|on|off|toggle}" >&2
+    echo "usage: surface-dgpu {status|on|off|toggle|probe}" >&2
     exit 2
     ;;
 esac

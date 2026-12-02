@@ -78,13 +78,21 @@ surface-dgpu status    # on | off | detached   (no root)
 surface-dgpu on        # needs root
 surface-dgpu off       # needs root
 surface-dgpu toggle    # needs root
+surface-dgpu probe     # needs root; diagnostics for ACPI failures
 ```
 
 ## Troubleshooting
 
-- GPU does not appear: `sudo surface-dgpu on`, then
-  `lspci -nn | grep 10de`. If it still does not, reboot (the embedded
-  controller can latch) and retry.
+- GPU does not appear: `sudo surface-dgpu on`, then `lspci -nn | grep 10de`.
+- `HGON` returns **`AE_BAD_PARAMETER`** and the GPU stays absent: run
+  `sudo surface-dgpu probe`. It tries several call forms and prints each ACPI
+  reply. A zero-argument `HGON` that fails with a non-AML error means the ACPI
+  method runs but cannot reach the embedded controller — the Surface Aggregator
+  (SAM) handshake is not set up. On the stock `linux-omarchy` kernel the
+  `MSHW0041:00` dGPU device shows `waiting_for_supplier` and the `surface_dgpu`
+  driver (which performs the SAM handshake) is not present; that support lives
+  in the linux-surface patch set. Inspect the firmware with
+  `sudo ./tools/dump-acpi.sh` if you want to see exactly what `HGON` calls.
 - Driver: `lsmod | grep nvidia` and `nvidia-smi`.
 - After a kernel update, DKMS should rebuild via the pacman hook; if not,
   `sudo dkms autoinstall`.
