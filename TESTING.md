@@ -1,5 +1,10 @@
 # Post-reboot test (ON -> OFF -> ON)
 
+**Status: verified 2026-12-01** on kernel `7.2.15-4-omarchy` with NVIDIA
+580.178.04. Cold ON `HGON -> 0x1` (~125 ms), OFF left `GGIV=0` and link status
+`0x1021` (no training error), re-ON `HGON -> 0x1` (~173 ms), `nvidia-smi` OK.
+Second `toggle` off/on cycle also verified.
+
 Run after a fresh boot. The firmware starts with the dGPU off.
 
 ```bash

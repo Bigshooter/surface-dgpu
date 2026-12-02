@@ -169,6 +169,12 @@ power_on() {
 power_off() {
   need_root
 
+  # Already down: nothing to do (avoids needless HGOF churn).
+  if ! dgpu_present && [ "$(ggiv)" = "0x0" ]; then
+    if base_attached; then echo "off"; else echo "detached"; fi
+    return 0
+  fi
+
   # Detach the driver/endpoint first so a link drop is a clean removal.
   local d
   if d=$(dgpu_path); then
@@ -191,7 +197,11 @@ power_off() {
   local reply
   reply=$(acpi_raw "$RP.HGOF")
   set_ssbr 1
-  printf 'HGOF -> %s (aborts at SCMD, before link retrain)\n' "$reply" >&2
+  case "$reply" in
+    *AE_BAD_PARAMETER*|*AE_AML*)
+      ;; # expected: SCMD aborted, so the link retrain was skipped
+    *) printf 'HGOF -> %s (expected an SCMD abort)\n' "$reply" >&2 ;;
+  esac
   echo "off"
 }
 
