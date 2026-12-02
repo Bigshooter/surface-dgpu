@@ -1,0 +1,4 @@
+# Allow the Omarchy bar widget to toggle the Surface Book 1 dGPU without a
+# password prompt. Scoped to this single helper; everything else still needs
+# a password.
+@USER@ ALL=(root) NOPASSWD: @BIN@

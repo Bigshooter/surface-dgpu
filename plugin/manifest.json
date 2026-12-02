@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "local.surface-dgpu",
+  "name": "Surface dGPU",
+  "version": "0.1.0",
+  "author": "bigshooter",
+  "description": "Toggle the Surface Book 1 discrete GPU (GeForce 940M) on and off from the Omarchy bar.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Dgpu.qml"
+  },
+  "barWidget": {
+    "displayName": "Surface dGPU",
+    "description": "Power the discrete GPU on or off",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

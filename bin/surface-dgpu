@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# Power the discrete GPU in a Surface Book 1 (GM108M / GeForce 940M) on and off.
+#
+# The firmware keeps the dGPU powered down until the ACPI method on
+# \_SB.PCI0.RP05 is called, so the device is absent from the PCI bus at boot.
+# This flips that switch through acpi_call and rescans the bus.
+#
+# Requires: acpi_call-dkms
+#   sudo pacman -S acpi_call-dkms
+#
+# Usage: surface-dgpu {status|on|off|toggle}
+#   status  - prints "on", "off", or "detached"; no root needed
+#   on/off  - change power state; needs root
+#   toggle  - switch, based on current state; needs root
+set -euo pipefail
+
+RP='\_SB.PCI0.RP05'
+PCI_VENDOR=0x10de
+BASE_BATTERY="${SURFACE_DGPU_BASE_BATTERY:-/sys/class/power_supply/BAT2}"
+
+die() { echo "surface-dgpu: $*" >&2; exit 1; }
+need_root() { [ "$(id -u)" -eq 0 ] || die "must run as root (use sudo)"; }
+
+# The keyboard base (and therefore the dGPU) is attached when its battery
+# shows up. On the Surface Book 1 the clipboard is BAT1 and the base is BAT2.
+base_attached() { [ -e "$BASE_BATTERY" ]; }
+
+# Print the sysfs path of the first NVIDIA PCI device, if any.
+dgpu_path() {
+  local d
+  for d in /sys/bus/pci/devices/*; do
+    if [ "$(cat "$d/vendor" 2>/dev/null || true)" = "$PCI_VENDOR" ]; then
+      printf '%s\n' "$d"
+      return 0
+    fi
+  done
+  return 1
+}
+
+dgpu_present() { dgpu_path >/dev/null 2>&1; }
+
+# Call an ACPI method through /proc/acpi/call.
+acpi() {
+  [ -e /proc/acpi/call ] || modprobe acpi_call
+  printf '%s\n' "$1" > /proc/acpi/call
+  local reply
+  reply=$(cat /proc/acpi/call)
+  # 0x0 means the method ran without an error; anything else is worth showing.
+  if [ -n "$reply" ] && [ "$reply" != "0x0" ]; then
+    printf 'acpi_call %s -> %s\n' "$1" "$reply" >&2
+  fi
+}
+
+power_on() {
+  need_root
+  base_attached || die "keyboard base is detached; the dGPU is unavailable"
+  if dgpu_present; then echo "on"; return 0; fi
+
+  acpi "${RP}.HGON"
+  sleep 1
+  echo 1 > /sys/bus/pci/rescan
+  sleep 1
+
+  dgpu_present || die "dGPU did not appear after HGON (firmware may be latched; reboot and retry)"
+  echo "on"
+}
+
+power_off() {
+  need_root
+  if ! dgpu_present; then echo "off"; return 0; fi
+
+  acpi "${RP}.HGOF"
+  sleep 1
+  # Cut the link so the device stops reporting as present if the EC leaves it.
+  local d
+  if d=$(dgpu_path); then
+    echo 1 > "$d/remove" 2>/dev/null || true
+  fi
+  echo "off"
+}
+
+status() {
+  base_attached || { echo detached; return 0; }
+  if dgpu_present; then echo on; else echo off; fi
+}
+
+case "${1:-status}" in
+  status) status ;;
+  on) power_on ;;
+  off) power_off ;;
+  toggle)
+    need_root
+    base_attached || die "keyboard base is detached; the dGPU is unavailable"
+    if dgpu_present; then power_off; else power_on; fi
+    ;;
+  *)
+    echo "usage: surface-dgpu {status|on|off|toggle}" >&2
+    exit 2
+    ;;
+esac
